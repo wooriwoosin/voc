@@ -6,6 +6,7 @@
 <title>VOC 분석 대시보드 v3</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
 :root{
@@ -185,14 +186,14 @@ body{font-family:'Noto Sans KR',sans-serif;background:var(--bg);color:var(--t1);
   <div class="dropzone" id="dz">
     <span class="dz-icon">📂</span>
     <div class="dz-main">파일을 드래그하거나 클릭하여 선택</div>
-    <div class="dz-sub">VOC_고객인입관리_*.csv · UTF-8</div>
-    <input type="file" id="fi" accept=".csv">
+    <div class="dz-sub">VOC_고객인입관리 CSV 또는 엑셀(.xlsx) · 일부만 걸러낸 파일도 가능</div>
+    <input type="file" id="fi" accept=".csv,.xlsx,.xls">
   </div>
   <div class="spec">
     <div class="spec-hd">필수 컬럼</div>
     <div class="spec-row">구분, 통신사, 기타 + 날짜 컬럼 1개 이상</div>
     <div class="spec-row">날짜 기준: 최초등록일(등록일) · 접수일자 · 개통일자</div>
-    <div class="spec-row">유치자정보(수기입력) — 협력점·담당자 분류</div>
+    <div class="spec-row">유치자정보(협력점 / 상담원 / 퇴사자&amp;미거래업체) 또는 예전 양식의 유치자정보(수기입력) — 협력점·담당자 분류</div>
   </div>
   <div class="daou">
     <div class="daou-hd">⚡ 다우오피스에서 바로 가져오기 (북마크)</div>
@@ -421,9 +422,17 @@ const AGENT_NUM_MAP = {'이상민8':'이상민87','이상민9':'이상민95'};
 // 비정상 담당자명 → 확인불가 처리
 const INVALID_AGENT = new Set(['영업팀','영업','자체','사자','영업업팀']);
 
-function getPartner(row) {
-  let raw = String(row['유치자정보(수기입력)']||'').trim();
-  if (!raw || raw==='nan') return null;
+// 유치자정보 칸 찾기 — 양식 변경 대응
+//   새 양식: 유치자정보(협력점) / 유치자정보(상담원) / 유치자정보(퇴사자&미거래업체)
+//   예전 양식: 유치자정보(수기입력) 한 칸에 자유 입력
+function field(row, prefix) {
+  for (const k in row) if (k.startsWith(prefix)) { const v = String(row[k] ?? '').trim(); return v && v !== 'nan' ? v : ''; }
+  return '';
+}
+const freeText = row => field(row, '유치자정보(수기입력)') || field(row, '유치자정보(퇴사자');
+
+function partnerFromText(raw) {
+  if (!raw) return null;
   if (raw.includes('유선') && raw.includes('/')) raw = raw.split('/')[0].replace(/유선\s*[:\s]*/,'').trim();
   if (raw.includes('무선') && !raw.includes('유선')) raw = raw.replace(/무선\s*[:\s]*/,'').trim();
   // 지역+이름 패턴 또는 영업팀 포함 → 담당자, 협력점 아님
@@ -434,10 +443,14 @@ function getPartner(row) {
   if (SELF_AGENTS.has(cleanRaw)) return null;
   return normalize(raw) || null;
 }
+function getPartner(row) {
+  const p = field(row, '유치자정보(협력점)');
+  if (p) return normalize(p) || null;          // 새 양식: 협력점 칸 그대로
+  return partnerFromText(freeText(row));
+}
 
-function getAgent(row) {
-  const raw = String(row['유치자정보(수기입력)']||'').trim();
-  if (!raw || raw==='nan') return null;
+function agentFromText(raw) {
+  if (!raw) return null;
   const m = raw.match(AGENT_RE);
   if (!m) return null;
   const region = m[1];
@@ -451,6 +464,17 @@ function getAgent(row) {
   const mapped = AGENT_NUM_MAP[name];
   if (mapped) name = mapped;
   return `${region} ${name}`;
+}
+// 새 양식 상담원 칸: "최성훈 주임 (chltjdgns@...)" → 이름만. 지역 정보가 없어 '지역미지정'으로 묶음
+const NO_REGION = '지역미지정';
+function getAgent(row) {
+  const a = field(row, '유치자정보(상담원)');
+  if (a) {
+    const m = a.match(/[가-힣]{2,5}/);
+    if (!m || SKIP.has(m[0])) return null;
+    return `${NO_REGION} ${m[0]}`;
+  }
+  return agentFromText(freeText(row));
 }
 
 // 패턴별 제외 키워드 — 해당 키워드가 텍스트에 있으면 해당 패턴에서 제외
@@ -539,8 +563,38 @@ fi.addEventListener('change', e => { if(e.target.files[0]) procFile(e.target.fil
 function showErr(msg){ const el=document.getElementById('err'); el.textContent='⚠ '+msg; el.style.display='block'; }
 function hideErr(){ document.getElementById('err').style.display='none'; }
 
+// 엑셀 → CSV와 같은 형태(헤더 = 컬럼명, 값 = 문자열)로 변환
+function fmtCell(v) {
+  if (v instanceof Date) {
+    const p = n => String(n).padStart(2, '0');
+    return `${v.getFullYear()}-${p(v.getMonth()+1)}-${p(v.getDate())} ${p(v.getHours())}:${p(v.getMinutes())}:${p(v.getSeconds())}`;
+  }
+  return v == null ? '' : String(v);
+}
+function procXlsx(file) {
+  if (typeof XLSX === 'undefined') { showErr('엑셀 읽기 기능을 불러오지 못했습니다. 새로고침 후 다시 시도하거나 CSV로 저장해서 올려주세요.'); return; }
+  const fr = new FileReader();
+  fr.onload = () => {
+    try {
+      const wb = XLSX.read(new Uint8Array(fr.result), { type: 'array', cellDates: true });
+      // '기타' 컬럼이 있는 시트를 찾음 (없으면 첫 시트)
+      let rows = null;
+      for (const n of wb.SheetNames) {
+        const r = XLSX.utils.sheet_to_json(wb.Sheets[n], { defval: '', raw: true });
+        if (r.length && Object.keys(r[0]).some(k => k.trim() === '기타')) { rows = r; break; }
+        if (!rows) rows = r;
+      }
+      rows = (rows || []).map(r => { const o = {}; for (const k in r) o[k.trim()] = fmtCell(r[k]); return o; });
+      initDB(rows, file.name);
+    } catch (e) { showErr(e.message); }
+  };
+  fr.onerror = () => showErr('엑셀 파일 읽기 실패');
+  fr.readAsArrayBuffer(file);
+}
+
 function procFile(file) {
   hideErr();
+  if (/\.xlsx?$/i.test(file.name)) return procXlsx(file);
   Papa.parse(file, {
     header:true, skipEmptyLines:true, encoding:'UTF-8',
     complete: r => { try{ initDB(r.data, file.name); } catch(e){ showErr(e.message); } },
@@ -565,7 +619,7 @@ function initDB(raw, filename) {
     const bad = Object.keys(raw[0])[0], good = bad.replace(/^\uFEFF/,'');
     raw.forEach(r=>{ r[good]=r[bad]; delete r[bad]; });
   }
-  if (!cols.includes('기타')) throw new Error("'기타' 컬럼을 찾을 수 없습니다.");
+  if (!cols.includes('기타')) throw new Error("'기타' 컬럼을 찾을 수 없습니다. 첫 줄에 컬럼명(기타, 등록일 등)이 있는 VOC 파일인지 확인해주세요." + (cols.length ? ` (읽은 컬럼: ${cols.slice(0,6).join(', ')}${cols.length>6?' …':''})` : ''));
 
   // 날짜 기준별 사용할 컬럼 탐지
   const dateCols = {};
@@ -992,6 +1046,7 @@ function buildAgent() {
       <button class="fbtn" id="ar-si" onclick="agentRegion('시흥',this)">시흥</button>
       <button class="fbtn" id="ar-ch" onclick="agentRegion('천안',this)">천안</button>
       <button class="fbtn" id="ar-bc" onclick="agentRegion('부천',this)">부천</button>
+      ${G._ad.some(a=>a.region===NO_REGION)?`<button class="fbtn" id="ar-nr" onclick="agentRegion('${NO_REGION}',this)" title="새 양식 상담원 칸 — 지역 정보 없음">${NO_REGION}</button>`:''}
     </div>
     <div id="agent-list"></div>
   `;
